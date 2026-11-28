@@ -1,4 +1,4 @@
-name: Build ReCode APK
+name: Build APK
 
 on:
   workflow_dispatch:
@@ -6,159 +6,317 @@ on:
     branches: [main, master]
 
 env:
-  NDK_VERSION: 27.2.12479018   # pinned in app/build.gradle.kts; without it the native (local model) code is silently dropped
+  RN_VERSION: 0.76.9            # React Native version of the generated app (New Architecture is on by default here)
+  NODE_VERSION: '20'
+  NDK_VERSION: 26.1.10909125    # what React Native 0.76 expects
   CMAKE_VERSION: 3.22.1
-  APK_NAME: ReCode-debug.apk
+  MIN_SDK: '29'                 # only used for the post-build check (template minSdk is lower)
+  APP_ID: com.vethos.chat
+  APK_NAME: Vethos.apk
 
 permissions:
   contents: write
 
 concurrency:
-  group: build-recode
+  group: build-apk
   cancel-in-progress: true
 
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 150
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      # Builds the HIGHEST ReCode_*.zip in the repo (ReCode_phase4.zip beats ReCode_phase3.zip) after unzipping it into
-      # a fresh folder. Old AICompany_*.zip files are ignored. With no ReCode zip, the project in the repo is used.
+      # Builds the HIGHEST-version zip in the repo (Vethos_v13.zip beats Vethos_v12.zip) after unzipping it into a
+      # brand-new folder. If the repo has no zip, the project folder (the one containing vethos.rn.json) is used.
       - name: Locate project
         shell: bash
         run: |
           set -euo pipefail
-          Z=$(ls ./ReCode*.zip 2>/dev/null | sort -V | tail -n1 || true)
+          Z=$(ls ./*.zip 2>/dev/null | sort -V | tail -n1 || true)
           ROOT=.
           if [[ -n "$Z" ]]; then
             echo "Using $Z"
-            rm -rf _build_src && mkdir _build_src
+            rm -rf _build_src
+            mkdir _build_src
             unzip -q -o "$Z" -d _build_src
             ROOT=_build_src
           fi
-          S=$(find "$ROOT" -maxdepth 3 -name settings.gradle.kts | head -n1 || true)
-          [[ -n "$S" ]] || { echo "::error::settings.gradle.kts not found. Put ReCode_*.zip (or the project folder) in the repo."; exit 1; }
-          D=$(cd "$(dirname "$S")" && pwd)
-          test -f "$D/app/build.gradle.kts"
-          chmod +x "$D/gradlew"
+          M=$(find "$ROOT" -maxdepth 3 -name vethos.rn.json | head -n1 || true)
+          if [[ -z "$M" ]]; then
+            echo "::error::vethos.rn.json not found. Put Vethos_vN.zip (or the project folder) in the repo."
+            exit 1
+          fi
+          D=$(cd "$(dirname "$M")" && pwd)
+          test -f "$D/App.js" && test -d "$D/src" && test -f "$D/ci/patch-android.py"
           echo "PROJECT_DIR=$D" >> "$GITHUB_ENV"
           echo "Project: $D"
 
-      # A fresh runner makes a NEW random debug key every build, so a new APK cannot be installed over the old one.
-      # Keep one fixed debug.keystore in the repo root (or next to settings.gradle.kts).
-      - name: Use fixed debug signing key
-        shell: bash
-        run: |
-          set -euo pipefail
-          K=""
-          for c in "$PROJECT_DIR/debug.keystore" "debug.keystore" "$PROJECT_DIR/signing-keys/debug.keystore"; do
-            [[ -f "$c" ]] && { K="$c"; break; }
-          done
-          if [[ -n "$K" ]]; then
-            mkdir -p "$HOME/.android" "$PROJECT_DIR/signing-keys"
-            cp "$K" "$HOME/.android/debug.keystore"
-            cp "$K" "$PROJECT_DIR/signing-keys/debug.keystore"
-            echo "Using fixed debug keystore: $K"
-          else
-            echo "::warning::debug.keystore not found - APK gets a random signature; uninstall the old app first."
-          fi
-
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
 
-      - name: Install NDK, CMake and Vulkan shader compiler
+      - uses: gradle/actions/setup-gradle@v6
+
+      - name: Install Android SDK parts
         shell: bash
         run: |
           set -euo pipefail
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKM" --licenses >/dev/null || true
-          "$SDKM" "cmake;${CMAKE_VERSION}" "ndk;${NDK_VERSION}" | tail -n 3
-          # compileSdk 37: install it when sdkmanager already knows it, otherwise Gradle downloads it itself.
-          "$SDKM" "platforms;android-37" | tail -n 2 || true
-          test -d "$ANDROID_HOME/ndk/${NDK_VERSION}"
-          sudo apt-get update -qq && sudo apt-get install -y glslc
-          glslc --version | head -n 1
+          need=()
+          [[ -d "$ANDROID_HOME/platforms/android-35" ]]        || need+=("platforms;android-35")
+          [[ -d "$ANDROID_HOME/build-tools/35.0.0" ]]          || need+=("build-tools;35.0.0")
+          [[ -d "$ANDROID_HOME/cmake/$CMAKE_VERSION" ]]        || need+=("cmake;${CMAKE_VERSION}")
+          [[ -d "$ANDROID_HOME/ndk/$NDK_VERSION" ]]            || need+=("ndk;${NDK_VERSION}")
+          if (( ${#need[@]} )); then
+            echo "Installing: ${need[*]}"
+            yes | "$SDKM" --licenses >/dev/null || true
+            "$SDKM" "${need[@]}" | tail -n 5
+          else
+            echo "All SDK parts already on the runner image"
+          fi
+          test -d "$ANDROID_HOME/ndk/$NDK_VERSION"
+          test -d "$ANDROID_HOME/cmake/$CMAKE_VERSION"
+          echo "ndk ok: $NDK_VERSION | cmake ok: $CMAKE_VERSION"
 
-      - name: Build debug APK
-        shell: bash
-        run: |
-          set -o pipefail
-          cd "$PROJECT_DIR"
-          ./gradlew --no-daemon --stacktrace :app:assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
-
-      - name: Verify APK
+      # The icon, adaptive/monochrome icon and splash screen live inside the
+      # project (res/ + themes.xml). Fail early if anything is missing.
+      # Generates a clean React Native app, then lays the Vethos source on top of it.
+      - name: Generate React Native app
         shell: bash
         run: |
           set -euo pipefail
-          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
-          BT="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n1)"
+          mkdir -p _rn && cd _rn
+          npx --yes @react-native-community/cli@latest init VethosApp --version "$RN_VERSION" \
+            --package-name "$APP_ID" --title Vethos --skip-install --skip-git-init --pm npm
+          test -f VethosApp/android/gradlew
+          echo "RN_APP=$GITHUB_WORKSPACE/_rn/VethosApp" >> "$GITHUB_ENV"
+
+      - name: Add Vethos source and dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RN_APP"
+          rm -rf App.tsx App.js __tests__
+          cp "$PROJECT_DIR/App.js" .
+          cp -r "$PROJECT_DIR/src" .
+          npm install --no-audit --no-fund --legacy-peer-deps
+          npm install --no-audit --no-fund --legacy-peer-deps llama.rn react-native-fs @react-native-async-storage/async-storage @react-native-documents/picker
+          # llama.rn downloads its prebuilt native libs in postinstall; make sure they are there
+          if ! ls node_modules/llama.rn/android/src/main/jniLibs >/dev/null 2>&1; then
+            node node_modules/llama.rn/install/download-native-artifacts.js
+          fi
+          ls node_modules/llama.rn/android/src/main/jniLibs
+          echo "LLAMA_RN=$(node -p "require('./node_modules/llama.rn/package.json').version")" >> "$GITHUB_ENV"
+          echo "--- JS syntax bundle check ---"
+          npx react-native bundle --platform android --dev false --entry-file index.js --bundle-output /tmp/check.bundle >/tmp/bundle.log 2>&1 || { cat /tmp/bundle.log; exit 1; }
+          tail -n 3 /tmp/bundle.log
+
+      - name: Fixed debug signing key (optional)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for c in "$PROJECT_DIR/debug.keystore" "debug.keystore"; do
+            if [[ -f "$c" ]]; then cp "$c" "$RN_APP/android/app/debug.keystore"; echo "Using fixed keystore: $c"; break; fi
+          done
+
+      - name: Patch Android project
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 "$PROJECT_DIR/ci/patch-android.py" "$RN_APP" "$PROJECT_DIR"
+
+      - name: Build release APK
+        shell: bash
+        run: |
+          set -o pipefail
+          cd "$RN_APP/android"
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace assembleRelease -PreactNativeArchitectures=arm64-v8a 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+
+      - name: Verify APK and prepare downloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$RN_APP/android/app/build/outputs/apk/release/app-release.apk"
+          BT="$ANDROID_HOME/build-tools/35.0.0"
           test -s "$APK"
           unzip -tq "$APK"
-          "$BT/apksigner" verify --print-certs "$APK" | grep -E "Verifies|SHA-256" || true
+          "$BT/apksigner" verify --verbose --print-certs "$APK" | grep -E "Verifies|SHA-256|Signer #1 certificate DN" || true
+          SIGNER=$("$BT/apksigner" verify --print-certs "$APK" | sed -nE 's/.*certificate SHA-256 digest: ([0-9a-f]+).*/\1/p' | head -n1)
+          echo "APK_SIGNER=${SIGNER:0:16}" >> "$GITHUB_ENV"
           "$BT/aapt2" dump badging "$APK" > badging.txt
-          grep -E "^package:|^sdkVersion|^targetSdkVersion|^native-code|^application-label:" badging.txt || true
-          grep -q "package: name='com.aicompany.app'" badging.txt || { echo "::error::package is not com.aicompany.app (old app keys would not carry over)"; exit 1; }
-          grep -q "launchable-activity" badging.txt || { echo "::error::no launcher activity"; exit 1; }
-          LIBS=$(unzip -l "$APK" | grep -E 'lib/arm64-v8a/.*\.so' || true)
-          echo "$LIBS"
-          # If the NDK was not found Gradle drops the native code and the APK still builds: catch that here.
-          for need in librecode_local.so librecode_adb.so; do
-            echo "$LIBS" | grep -q "$need" || { echo "::error::$need missing - local models would not work"; exit 1; }
-          done
+          "$BT/aapt2" dump xmltree --file AndroidManifest.xml "$APK" > manifest-tree.txt
+          grep -E "^package:|^(min)?[sS]dkVersion|^targetSdkVersion|^native-code|^launchable-activity" badging.txt || true
+          MIN=$(sed -nE "s/^(minSdkVersion|sdkVersion):'([0-9]+)'.*/\2/p" badging.txt | head -n1)
+          echo "APK minSdk = ${MIN:-unknown}"
+          [[ -n "$MIN" ]] || { echo "::error::could not read minSdk from APK"; exit 1; }
+          (( MIN <= MIN_SDK )) || { echo "::error::APK minSdk is $MIN, Android 10 (API 29) will refuse to install it"; exit 1; }
+          echo "APK_MINSDK=$MIN" >> "$GITHUB_ENV"
+          grep -q "launchable-activity" badging.txt || { echo "::error::no launcher activity in APK"; exit 1; }
+          grep -q "native-code: *'arm64-v8a'" badging.txt || { echo "::error::APK is not arm64-v8a"; exit 1; }
+          unzip -l "$APK" | grep -E 'lib/arm64-v8a/.*\.so' | head -40
+          unzip -l "$APK" | grep -qE 'lib/arm64-v8a/librnllama' || { echo "::error::llama.rn native library (librnllama*.so) missing in APK"; exit 1; }
+          unzip -l "$APK" | grep -qE 'assets/index.android.bundle' || { echo "::error::JS bundle missing in APK"; exit 1; }
           mkdir -p dist
           cp "$APK" "dist/$APK_NAME"
-          cp "$PROJECT_DIR"/app/build/outputs/gpuRuntime/debug/*.gz dist/ 2>/dev/null || true
-          sha256sum "dist/$APK_NAME" | tee "dist/$APK_NAME.sha256"
+          cd dist
+          sha256sum "$APK_NAME" | tee "$APK_NAME.sha256"
+          split -b 3M -d -a 2 "$APK_NAME" "$APK_NAME.part"
+          sha256sum "$APK_NAME".part* > parts.sha256
+          zip -q -9 Vethos.zip "$APK_NAME"
+          zip -T Vethos.zip
 
-      - uses: actions/upload-artifact@v4
+      - name: Create Termux download helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          cat > get-vethos.sh <<'SCRIPT'
+          #!/bin/sh
+          BASE="https://github.com/@REPO@/releases/download/@TAG@"
+          APK="@APK@"
+          fetch() {
+            n=0
+            until wget -c -T 30 -q --show-progress "$BASE/$1"; do
+              n=$((n+1)); [ "$n" -ge 30 ] && return 1
+              echo "retry $n ..."; sleep 3
+            done
+          }
+          fetch "$APK.sha256" || { echo "hash file nahi mili"; exit 1; }
+          i=0
+          while [ "$i" -lt 5 ]; do
+            fetch "$APK" && sha256sum -c "$APK.sha256" && { echo "OK: $APK verified"; exit 0; }
+            rm -f "$APK"; i=$((i+1))
+          done
+          echo "Tukdon se download kar raha hoon ..."
+          rm -f parts.sha256
+          fetch parts.sha256 || exit 1
+          while read -r h f; do
+            n=0
+            until [ -f "$f" ] && echo "$h  $f" | sha256sum -c - >/dev/null 2>&1; do
+              rm -f "$f"; n=$((n+1)); [ "$n" -gt 15 ] && exit 1
+              fetch "$f" </dev/null || exit 1
+            done
+          done < parts.sha256
+          cat "$APK".part* > "$APK"
+          sha256sum -c "$APK.sha256"
+          SCRIPT
+          # YAML already removed the block indent; nothing else to strip
+          sed -i "s|@REPO@|${GITHUB_REPOSITORY}|; s|@TAG@|vethos-build-${GITHUB_RUN_NUMBER}|; s|@APK@|${APK_NAME}|" get-vethos.sh
+          chmod +x get-vethos.sh
+          sh -n get-vethos.sh
+
+      - name: Write release notes
+        shell: bash
+        run: |
+          {
+            echo "Vethos build ${GITHUB_RUN_NUMBER}"
+            echo
+            echo "- React Native ${RN_VERSION} (New Architecture), arm64-v8a only, minSdk ${APK_MINSDK}"
+            echo "- Engine: llama.rn ${LLAMA_RN} (llama.cpp)"
+            echo "- SHA256: $(cut -d' ' -f1 "dist/$APK_NAME.sha256")"
+          } > release-notes.md
+          cat release-notes.md
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
         with:
-          name: ReCode-debug
+          name: Vethos
           path: dist/
           retention-days: 14
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
-          tag_name: recode-build-${{ github.run_number }}
-          name: ReCode debug build ${{ github.run_number }}
-          body: "ReCode debug build - package com.aicompany.app"
+          tag_name: vethos-build-${{ github.run_number }}
+          name: Vethos build ${{ github.run_number }}
+          body_path: release-notes.md
           prerelease: true
           fail_on_unmatched_files: true
           files: |
-            dist/ReCode-debug.apk
-            dist/ReCode-debug.apk.sha256
+            dist/Vethos.apk
+            dist/Vethos.apk.sha256
+            dist/Vethos.zip
+            dist/Vethos.apk.part*
+            dist/parts.sha256
+            dist/get-vethos.sh
 
-      # Unit tests run after the APK is saved and never block it.
-      - name: Run unit tests
-        continue-on-error: true
+      - name: Verify release download checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
-          cd "$PROJECT_DIR"
-          ./gradlew --no-daemon :app:testDebugUnitTest 2>&1 | tee "$GITHUB_WORKSPACE/test.log"
+          set -euo pipefail
+          TAG="vethos-build-${GITHUB_RUN_NUMBER}"
+          for i in 1 2 3 4 5; do
+            rm -rf check && mkdir check
+            if gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+              -p "$APK_NAME" -p "$APK_NAME.sha256" -D check \
+              && (cd check && sha256sum -c "$APK_NAME.sha256"); then
+              echo "Release round-trip checksum OK"; exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::Release APK checksum verification failed"
+          exit 1
+
+      - name: Job summary
+        shell: bash
+        run: |
+          TAG="vethos-build-${GITHUB_RUN_NUMBER}"
+          HASH=$(cut -d' ' -f1 "dist/$APK_NAME.sha256")
+          {
+            echo '## Vethos APK ready'
+            echo
+            echo "React Native ${RN_VERSION} | llama.rn ${LLAMA_RN} | minSdk ${APK_MINSDK} | arm64-v8a"
+            echo
+            echo "SHA256: $HASH"
+            echo
+            echo "Signing key: ${APK_SIGNER:-unknown} (must stay the same between builds to install as an update)"
+            echo
+            echo "Release: https://github.com/$GITHUB_REPOSITORY/releases/tag/$TAG"
+            echo
+            echo 'Termux:'
+            echo '```sh'
+            echo 'pkg install wget -y'
+            echo "wget https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/get-vethos.sh"
+            echo 'sh get-vethos.sh'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Show useful build errors
         if: failure()
         shell: bash
         run: |
           [[ -f build.log ]] || exit 0
-          grep -nE 'error:|fatal error|undefined reference|undeclared|FAILED:|What went wrong|CMake Error|e: file|e: ' build.log \
-            | cut -c1-260 | head -60 | tee first-errors.txt || true
-          { echo '## Build failed - first errors'; echo '```'; cat first-errors.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          # first real compiler/linker errors, long command lines cut short
+          grep -nE 'error:|fatal error|undefined reference|undeclared|FAILED:|What went wrong|CMake Error' build.log \
+            | grep -v 'Werror' | cut -c1-260 | head -40 > first-errors.txt || true
+          cat first-errors.txt
+          {
+            echo '## Build failed - first errors'
+            echo '```'
+            cat first-errors.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload build log
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-log
           path: |
             build.log
             first-errors.txt
+            badging.txt
+            manifest-tree.txt
           retention-days: 7
           if-no-files-found: ignore
