@@ -107,7 +107,7 @@ jobs:
           cp "$PROJECT_DIR/App.js" .
           cp -r "$PROJECT_DIR/src" .
           npm install --no-audit --no-fund --legacy-peer-deps
-          npm install --no-audit --no-fund --legacy-peer-deps llama.rn react-native-fs @react-native-async-storage/async-storage @react-native-documents/picker
+          npm install --no-audit --no-fund --legacy-peer-deps llama.rn react-native-fs @react-native-async-storage/async-storage@2.2.0 @react-native-documents/picker
           # llama.rn downloads its prebuilt native libs in postinstall; make sure they are there
           if ! ls node_modules/llama.rn/android/src/main/jniLibs >/dev/null 2>&1; then
             node node_modules/llama.rn/install/download-native-artifacts.js
