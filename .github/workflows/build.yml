@@ -16,7 +16,7 @@ jobs:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
@@ -27,14 +27,44 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v4
-        with:
-          packages: 'platform-tools'
 
-      - name: Install required Android SDK packages
+      - name: Install Android SDK packages
+        shell: bash
         run: |
           set -euo pipefail
-          sdkmanager --install "platforms;android-34" "build-tools;34.0.0"
+          sdkmanager --install "platform-tools" "platforms;android-34" "build-tools;34.0.0"
           yes | sdkmanager --licenses >/dev/null || true
+
+      - name: Find Android project (or extract SGPlayer.zip)
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+          SETTINGS_FILE="$(find "$GITHUB_WORKSPACE" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -not -path '*/.git/*' -print -quit)"
+          if [ -z "$SETTINGS_FILE" ]; then
+            ZIP_FILE="$(find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -iname 'SGPlayer.zip' -print -quit)"
+            if [ -z "$ZIP_FILE" ]; then
+              ZIP_FILE="$(find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -iname '*.zip' -print -quit)"
+            fi
+            if [ -n "$ZIP_FILE" ]; then
+              EXTRACT_DIR="$RUNNER_TEMP/sgplayer-source"
+              mkdir -p "$EXTRACT_DIR"
+              unzip -q "$ZIP_FILE" -d "$EXTRACT_DIR"
+              SETTINGS_FILE="$(find "$EXTRACT_DIR" -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print -quit)"
+            fi
+          fi
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "ERROR: No Gradle settings file or usable project ZIP found."
+            find "$GITHUB_WORKSPACE" -maxdepth 4 -type f | head -100
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$SETTINGS_FILE")"
+          if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
+            echo "ERROR: app/build.gradle is missing in $PROJECT_DIR"
+            exit 1
+          fi
+          echo "Android project directory: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -53,7 +83,7 @@ jobs:
           KS="$RUNNER_TEMP/sgplayer.p12"
           if [ -n "${KEYSTORE_BASE64:-}" ]; then
             if [ -z "${KEYSTORE_PASSWORD_SECRET:-}" ] || [ -z "${KEY_ALIAS_SECRET:-}" ] || [ -z "${KEY_PASSWORD_SECRET:-}" ]; then
-              echo "ERROR: All four signing secrets must be configured."
+              echo "ERROR: Configure all signing secrets."
               exit 1
             fi
             printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KS"
@@ -61,14 +91,12 @@ jobs:
             SP="$KEYSTORE_PASSWORD_SECRET"
             AL="$KEY_ALIAS_SECRET"
             KP="$KEY_PASSWORD_SECRET"
-            echo "Using repository signing keystore."
           else
             SP="$(openssl rand -hex 16)"
             AL="sgplayer"
             KP="$SP"
             echo "::add-mask::$SP"
             keytool -genkeypair -keystore "$KS" -storetype PKCS12 -alias "$AL" -keyalg RSA -keysize 2048 -validity 10000 -storepass "$SP" -keypass "$KP" -dname "CN=SG Player, O=SG Player, C=PK"
-            echo "Generated temporary signing key."
           fi
           {
             echo "KEYSTORE_PATH=$KS"
@@ -78,20 +106,23 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Build release APK
-        run: gradle --no-daemon --stacktrace assembleRelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          gradle --no-daemon --stacktrace assembleRelease
 
       - name: Locate and rename APK
         shell: bash
         run: |
           set -euo pipefail
-          APK="app/build/outputs/apk/release/app-release.apk"
+          APK="$PROJECT_DIR/app/build/outputs/apk/release/app-release.apk"
           if [ ! -f "$APK" ]; then
-            echo "ERROR: Release APK was not created."
-            find app/build/outputs -type f -name '*.apk' -print 2>/dev/null || true
+            find "$PROJECT_DIR" -type f -name '*.apk' -print || true
             exit 1
           fi
-          cp "$APK" SG-Player.apk
-          ls -lh SG-Player.apk
+          cp "$APK" "$GITHUB_WORKSPACE/SG-Player.apk"
+          ls -lh "$GITHUB_WORKSPACE/SG-Player.apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
