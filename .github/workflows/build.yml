@@ -2,13 +2,19 @@ name: Build SG Player APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -20,7 +26,15 @@ jobs:
           java-version: '17'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools'
+
+      - name: Install required Android SDK packages
+        run: |
+          set -euo pipefail
+          sdkmanager --install "platforms;android-34" "build-tools;34.0.0"
+          yes | sdkmanager --licenses >/dev/null || true
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -33,25 +47,28 @@ jobs:
           KEYSTORE_PASSWORD_SECRET: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS_SECRET: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD_SECRET: ${{ secrets.KEY_PASSWORD }}
+        shell: bash
         run: |
-          set -e
-          KS="$RUNNER_TEMP/sgplayer.jks"
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$KS"
+          set -euo pipefail
+          KS="$RUNNER_TEMP/sgplayer.p12"
+          if [ -n "${KEYSTORE_BASE64:-}" ]; then
+            if [ -z "${KEYSTORE_PASSWORD_SECRET:-}" ] || [ -z "${KEY_ALIAS_SECRET:-}" ] || [ -z "${KEY_PASSWORD_SECRET:-}" ]; then
+              echo "ERROR: All four signing secrets must be configured."
+              exit 1
+            fi
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$KS"
+            keytool -list -keystore "$KS" -storepass "$KEYSTORE_PASSWORD_SECRET" >/dev/null
             SP="$KEYSTORE_PASSWORD_SECRET"
             AL="$KEY_ALIAS_SECRET"
             KP="$KEY_PASSWORD_SECRET"
-            echo "Using your own keystore from repository secrets."
+            echo "Using repository signing keystore."
           else
             SP="$(openssl rand -hex 16)"
             AL="sgplayer"
             KP="$SP"
             echo "::add-mask::$SP"
-            keytool -genkeypair -keystore "$KS" -storetype PKCS12 -alias "$AL" \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass "$SP" -keypass "$KP" \
-              -dname "CN=M Rafeeq, O=SG Player, C=PK"
-            echo "No keystore secret found: generated a temporary signing key."
+            keytool -genkeypair -keystore "$KS" -storetype PKCS12 -alias "$AL" -keyalg RSA -keysize 2048 -validity 10000 -storepass "$SP" -keypass "$KP" -dname "CN=SG Player, O=SG Player, C=PK"
+            echo "Generated temporary signing key."
           fi
           {
             echo "KEYSTORE_PATH=$KS"
@@ -61,10 +78,20 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Build release APK
-        run: gradle --no-daemon assembleRelease
+        run: gradle --no-daemon --stacktrace assembleRelease
 
-      - name: Rename APK
-        run: cp app/build/outputs/apk/release/app-release.apk SG-Player.apk
+      - name: Locate and rename APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK" ]; then
+            echo "ERROR: Release APK was not created."
+            find app/build/outputs -type f -name '*.apk' -print 2>/dev/null || true
+            exit 1
+          fi
+          cp "$APK" SG-Player.apk
+          ls -lh SG-Player.apk
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
@@ -72,3 +99,4 @@ jobs:
           name: SG-Player-APK
           path: SG-Player.apk
           if-no-files-found: error
+          retention-days: 14
